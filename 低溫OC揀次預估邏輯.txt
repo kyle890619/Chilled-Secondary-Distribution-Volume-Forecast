@@ -1,0 +1,55 @@
+專案名稱：低溫 OC 預估揀次模型 (Chronos2_AllDC_Raining) 
+目標：針對各物流中心 (DC) 進行未來 6 天的每日揀次 (Picking Volume) 預測。
+核心技術：Python, Pandas, SQL (PostgreSQL/MySQL), Chronos2 (Time-series Model)
+=============================================================================
+
+一、 資料萃取 (Data Extraction)
+1. 內部營運資料 (PostgreSQL)：
+   - 提取林口倉 (LC) 與其他倉別 (All DC) 的歷史揀貨與出貨資料。
+   - 提取工作日排程 (Workday)。
+   - 提取各區域歷史降雨量 (Rainfall)。
+2. 外部天氣特徵 (Crawler DB & MySQL)：
+   - 未來 7 天天氣預測：從 Crawler_data 抓取目標區域的氣象局預測資料。
+   - 歷史天氣資料：從 EC 資料庫抓取各縣市的歷史最高溫、最低溫。
+
+二、 資料清洗與轉置 (Data Preprocessing & Transformation)
+1. 營運資料整併：
+   - 統一「進貨指定日」為 datetime 格式，並計算對應的「週別」(0-6)。
+   - 將所有倉別資料 (LC 與其他 DC) 垂直合併 (Concat)，並與 Workday 資料進行 Left Join。
+2. 天氣特徵工程 (Pivot & Melt)：
+   - 將天氣預測資料從寬表 (Wide Format) 透過 Melt 轉成長表 (Long Format)，再依據早晚時段 (時段1、時段2) 進行 Pivot 展開，萃取出最高溫、最低溫與天氣狀況。
+   - 建立 地區與倉別 (DC) 的對映字典 (Mapping Dict)，例如：'桃園市大溪區_1' -> 'BD', '新北市林口區' -> 'LC' 等，確保外部天氣精準對應至各 DC 節點。
+   - 處理歷史天氣時，針對 2024 年的空白數據，採用將日期減去 366 天 (閏年) 映射回 2023 年的方式進行補值對齊。
+
+三、 進階特徵工程 (Feature Engineering)
+1. 檔期計算 (ACTIVITY)：
+   - 以 2023-01-11 為基準日，設定 14 天為一個循環週期 (Cycle)。
+   - 偶數週期標籤為 0，奇數週期標籤為 1，藉此捕捉營運上的週期性波動。
+2. 日曆特徵 (Calendar Features)：
+   - 導入 `holidays.Taiwan` 套件，自動標記國定假日 (is_holiday)。
+   - 標記週末 (is_weekend)。
+   - 針對週別進行 One-hot Encoding (day_0 到 day_6)，讓模型能獨立判斷每天的權重。
+
+四、 模型預測 (Predictive Modeling - Chronos2)
+1. 預測目標：
+   - 模型先後進行兩次預測：首先預測 `items` (項目數)，最後預測 `target` (總揀次)。
+2. 資料切分 (Data Splitting)：
+   - 以「今天 (Today)」為界線，精確切分為「歷史訓練集 (Historical/Today)」與「未來預測集 (Future)」。
+   - 針對今天的資料去重 (GroupBy保留第一筆)，確保資料輸入模型的穩定性。
+3. 數值型態確保：
+   - 預測前強制將所有溫度、雨量、檔期、日曆特徵轉換為 `float64`。
+   - 針對缺失值 (NaN)，歷史資料以「平均值 (Mean)」填補，未來資料以「0」填補。
+4. Pipeline 執行：
+   - 設定 `prediction_length = 6`。
+   - 使用 Chronos2Pipeline 進行多分位數預測 (Quantile Levels: 0.1, 0.5, 0.9)。
+
+五、 預測結果後處理與資料寫入 (Post-processing & Data Loading)
+1. 格式化：
+   - 將預測結果 (predictions) 四捨五入取整數，並補上千分位逗號便於人類閱讀 (後續寫入 DB 前再清洗掉)。
+   - 新增中文「週別」(週一至週日) 標籤。
+   - 新增 `PREDICTION_AT` 欄位，標記預測計算的基準日 (最早預測日期減一天)。
+2. 資料庫寫入：
+   - 將最終結果 Append 寫回 PostgreSQL 的 `OC_prediction_pickup` 表中，供數位儀表板或其他系統調用。
+3. 報表產出：
+   - 依據 8 個 DC (RF, LC, DS, DD, BD, YL, YT, HT) 將 DataFrame 拆分。
+   - 分別匯出成 8 份獨立的 Excel 報表 (例如：低溫OC預測_LC_2024-X-X_2024-X-X.xlsx)，並儲存至對應的共享路徑中。
